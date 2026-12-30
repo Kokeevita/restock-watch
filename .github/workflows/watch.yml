@@ -1,8 +1,12 @@
-# 재입고 감시 — GitHub 무료 자동 실행(준비만 해 둔 파일. GitHub 저장소에 올린 뒤에 돈다)
-# 하루 종일 매시 23분(11/10 20:5x: 08~20시만 돌게 했더니 19:05·20:23 정시 실행이 한 번도 안 돌아, 밤에도 돌려 바로 확인할 수 있게 함 — 밤 실행은 목록만 읽어 1분 안). 상세(옵션) 읽기는 9·12·15·18시와 상품 단위 재입고가 생긴 상품만.
+# 재입고 감시 — GitHub 무료 자동 실행 (12/30 고침)
+# GitHub가 예약 실행(schedule)을 자주 빠뜨린다: 12/4까지 하루 6~18번 돌던 것이 12/5부터 1~5번만 돌았다. 직접 부르는 실행(workflow_dispatch)은 바로 돈다.
+# 그래서 한 번 켜지면 다섯 시간쯤 30분마다(밤 21시~아침 7시는 두 시간마다) 보고, 끝나면서 다음 차례를 스스로 부른다.
+#   예약 줄은 그 이어 부르기가 끊겼을 때 다시 켜지라고 남겨 둔다. 돌고 있는 동안 또 불리면 하나만 기다린다(concurrency) → 늘 한 줄로만 돈다.
+#   완전히 멈추려면 Actions 화면에서 이 workflow를 Disable 한다.
+# 옵션까지 다 읽는 것은 프로그램이 정한 칸(9 · 11 · 13 · 15 · 17시)마다 한 번이라, 자주 돌아도 읽는 양은 목록뿐이다.
 name: restock-watch
 on:
-  push:   # 프로그램을 고쳐 올리면 한 번 바로 돈다(자동 실행이 남기는 기록 저장은 다시 돌리지 않는다)
+  push:   # 프로그램을 고쳐 올리면 한 번 바로 돌고 이어서 다음 차례를 부른다(자동 실행이 남기는 기록 저장은 다시 돌리지 않는다)
     branches: [main]
     paths: ['restock_watch.py', '.github/workflows/watch.yml']
   schedule:
@@ -10,22 +14,39 @@ on:
   workflow_dispatch: {}
 permissions:
   contents: write
+  actions: write   # 다음 차례를 부르는 데만 쓴다
 concurrency:
   group: restock-watch
   cancel-in-progress: false
 jobs:
   watch:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 355
+    env:
+      EVENT: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@v4
-      - name: 감시
-        run: python3 -I restock_watch.py --dir .
-      - name: 결과 저장
+      - name: 감시와 결과 저장
         run: |
           git config user.name 'restock-watch'
           git config user.email 'restock-watch@users.noreply.github.com'
-          git add state docs
-          git commit -m "감시 $(TZ=Asia/Seoul date +%F_%H%M)" || exit 0
-          git pull --rebase -q origin main
-          git push
+          end=$(( $(date +%s) + 5 * 3600 )); bad=0
+          while :; do
+            python3 -I restock_watch.py --dir . --opt-hours 9,11,13,15,17 || bad=1
+            git add state docs
+            if git commit -q -m "감시 $(TZ=Asia/Seoul date +%F_%H%M)"; then git pull --rebase -q origin main && git push -q || bad=1; fi
+            # 특가 경보는 바로 메일이 가게 여기서 끝낸다. 목록을 못 읽어 버린 때(skip.json)는 계속 본다
+            if [ "$bad" = 1 ] && [ ! -f state/skip.json ]; then break; fi
+            h=$(TZ=Asia/Seoul date +%-H); nap=1800; if [ "$h" -ge 21 ] || [ "$h" -lt 7 ]; then nap=7200; fi
+            if [ "$EVENT" = push ] || [ $(( $(date +%s) + nap )) -ge "$end" ]; then break; fi
+            sleep "$nap"
+          done
+          exit $bad
+      - name: 다음 차례 부르기
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOW: ${{ job.status }}
+        run: |
+          if [ "$HOW" != success ]; then sleep 1800; fi   # 잘못된 채로 쉬지 않고 되풀이하지 않게
+          gh workflow run watch.yml --repo "$GITHUB_REPOSITORY" --ref main
