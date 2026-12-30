@@ -33,6 +33,8 @@
     할인 없음(특가 분류인데 할인 0) · 0원 이하 · 수량(2개 ≠ 1개 × 2 — 혜택 '구매수량에 관계없이') · 계산 거절(판매 중인데)
     · 분류 밖 할인(특가 분류가 아닌데 목록 할인판매가 < 판매가) · 목록에 할인판매가가 안 보임(표시 설정)
   한 번 경보 — 바뀐 것을 한 번 알리고 새 값을 기준으로 삼는다: 판매가 바뀜(특가 금액을 판매가에 넣으면 할인이 한 번 더 빠짐) · 최종가 30% 넘게 떨어짐
+  사업자 회원만 사는 특가(12/30 경현님): 할인혜택의 참여대상이 사업자 쪽 등급이면 비회원에게 할인이 없는 것이 맞다. 특가 품목의 절반 넘게 그렇게 바뀐 것을 본 뒤로는
+    (state/specials.json의 biz) 거꾸로 '비회원에게도 특가가 붙은 것'을 경보로 낸다 — 새 특가를 만들며 참여대상을 빠뜨린 때. 사업자의 값은 비회원 연결로 볼 수 없다
   기록만: 새 특가 품목 · 특가에서 빠짐 · 최종가 오름 · 2개 계산 안 됨(재고 1개 등)
   새 경보는 SPECIAL_RECHECK(6분) 뒤 다시 계산해 같을 때만 낸다 — 카페24 설정을 바꾼 직후 3~5분은 계산이 옛 값과 섞인다(점검 다5).
   메일 = GitHub 실행 실패. 실패하면 watch.yml '결과 저장'이 건너뛰어지므로 이 프로그램이 기록을 먼저 올린(commit · push) 뒤 실패로 끝낸다.
@@ -333,8 +335,14 @@ def special_observe(g, lst, sp):
             'list': {no: (e.get('pr') or 0, e.get('dc') or 0, e.get('s')) for no, e in lst.items()}}
 
 
-def special_findings(obs, base, stamp):
-    """관찰 → (계속 경보 {열쇠: 글}, 한 번 경보 {열쇠: 글}, 기록 [글], 새 기준 {품목: 값})"""
+def special_biz(obs, state):
+    """사업자 회원만 사는 특가로 바뀌었는가: 전에 그렇게 본 적이 있거나, 계산된 품목의 절반 이상이 비회원에게 할인이 없다"""
+    got = [r['c1'] for r in obs['items'].values() if r.get('c1')]
+    return bool(state.get('biz')) or (bool(got) and 2 * sum(1 for c in got if c['d'] <= 0) >= len(got) and len(got) > 1)
+
+
+def special_findings(obs, base, stamp, biz=False):
+    """관찰 → (계속 경보 {열쇠: 글}, 한 번 경보 {열쇠: 글}, 기록 [글], 새 기준 {품목: 값}). biz = 사업자 회원만 사는 특가(12/30)"""
     keep, once, info, nb = {}, {}, [], {}
     fmt = lambda v: '{:,}'.format(v)
     for key, r in sorted(obs['items'].items()):
@@ -343,7 +351,9 @@ def special_findings(obs, base, stamp):
             keep['calc:' + key] = '%s(%s) — 판매 중인데 1개 계산을 카페24가 거절' % (nm, key)
             continue
         p, d1, o1 = c1['p'], c1['d'], c1['o']
-        if d1 <= 0:
+        if biz and d1 > 0:
+            keep['open:' + key] = '%s(%s) — 비회원에게도 특가 %s원이 붙음: 할인혜택의 참여대상을 회원(사업자 쪽 등급)으로' % (nm, key, fmt(o1))
+        if d1 <= 0 and not biz:
             keep['nodc:' + key] = '%s(%s) — 특가 분류인데 할인이 붙지 않음(판매가 %s원 그대로)' % (nm, key, fmt(p))
         if o1 <= 0:
             keep['zero:' + key] = '%s(%s) — 할인 뒤 %s원(0원 이하)' % (nm, key, fmt(o1))
@@ -356,7 +366,7 @@ def special_findings(obs, base, stamp):
             if b.get('p') != p:
                 once['price:%s:%d' % (key, p)] = '%s(%s) — 판매가 %s → %s원: %s' % (nm, key, fmt(b.get('p') or 0), fmt(p), (
                     '특가 금액을 판매가에 넣은 것이면 할인이 한 번 더 빠집니다(판매가는 평소 가격 그대로 두기)' if p < (b.get('p') or 0) else '평소 가격을 바꾼 것이면 그대로 두세요'))
-            if o1 < (b.get('o1') or 0) * (1 - SPECIAL_DROP):
+            if o1 < (b.get('o1') or 0) * (1 - SPECIAL_DROP) and not biz:
                 once['drop:%s:%d' % (key, o1)] = '%s(%s) — 최종가 %s → %s원(%d%% 떨어짐)' % (nm, key, fmt(b['o1']), fmt(o1), round(100 * (1 - o1 / b['o1'])))
             elif o1 != b.get('o1'):
                 info.append('최종가 바뀜 %s %s → %s' % (key, fmt(b.get('o1') or 0), fmt(o1)))
@@ -378,7 +388,7 @@ def special_findings(obs, base, stamp):
         if no not in sp:
             if st == '판매' and pr and dc and dc < pr:
                 keep['outside:%d' % no] = '상품 %d — 특가 분류(200) 밖인데 목록에 할인 %s → %s원: 특가면 분류에 넣고, 아니면 할인혜택 확인' % (no, fmt(pr), fmt(dc))
-        elif st == '판매' and no not in errs and not (pr and dc and dc < pr):
+        elif st == '판매' and not biz and no not in errs and not (pr and dc and dc < pr):
             hidden.append(no)
     if hidden:
         keep['listdc'] = '특가 분류 판매 상품 %s의 목록에 할인판매가가 안 보임 — 상품정보 표시설정의 할인판매가 · 할인혜택 기간 확인' % ', '.join(map(str, hidden))
@@ -443,14 +453,16 @@ def special_run(root, base, stamp, now, lst, sp, log):
     obs = special_observe(g, lst, sp)
     if obs['errs'] and not obs['items']:
         raise RuntimeError('판매 중 특가를 하나도 못 읽음(%s)' % ','.join(map(str, obs['errs'])))
-    keep, once, info, nb = special_findings(obs, basep, stamp)
+    biz = special_biz(obs, state)
+    keep, once, info, nb = special_findings(obs, basep, stamp, biz)
     fresh = [k for k in keep if k not in (state.get('alerts') or {})]
     rechecked = ''
     if (fresh or once) and SPECIAL_RECHECK >= 0:
         time.sleep(SPECIAL_RECHECK)   # 카페24 설정을 바꾼 직후 3~5분은 계산이 옛 값과 섞인다 — 같은 결과일 때만 경보
         lst2, sp2 = special_lists(base)
         obs = special_observe(Guest(base), lst2, sp2)
-        keep2, once2, info, nb = special_findings(obs, basep, stamp)
+        biz = special_biz(obs, state)
+        keep2, once2, info, nb = special_findings(obs, basep, stamp, biz)
         dropped = [k for k in list(keep) + list(once) if k not in keep2 and k not in once2]
         keep = {k: m for k, m in keep2.items() if k in keep or k in (state.get('alerts') or {})}
         once = {k: m for k, m in once2.items() if k in once}
@@ -458,9 +470,12 @@ def special_run(root, base, stamp, now, lst, sp, log):
     mail, lines = special_alerts(keep, once, state, set(obs['errs']), stamp, now)
     state['base'] = nb
     state['checked'] = stamp
+    if biz:
+        state['biz'] = True
     state.pop('fail', None)   # 검사를 해냈으면 '못 함' 이어짐을 지운다
     save(path, state)
-    log('특가 %d개 · 품목 %d · 경보 %d(새 %d · 계속 %d · 바뀜 %d · 해소 %d)%s%s%s' % (
+    log('특가%s %d개 · 품목 %d · 경보 %d(새 %d · 계속 %d · 바뀜 %d · 해소 %d)%s%s%s' % (
+        '(사업자만)' if biz else '',
         len(obs['sp']), len(obs['items']), len(state.get('alerts') or {}),
         sum(1 for x in lines if x[0] == '새 경보'), sum(1 for x in lines if x[0] == '계속'), sum(1 for x in lines if x[0] == '바뀜'),
         sum(1 for x in lines if x[0] == '해소'), rechecked, (' · 못 읽음 %s' % ','.join(map(str, obs['errs']))) if obs['errs'] else '',
